@@ -33,7 +33,9 @@ const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "internvl",
 ];
 
+// Use the derived field reader inside Deserialize so we can resolve the two activation names.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Config {
     #[serde(default)]
     pub model_type: String,
@@ -53,8 +55,8 @@ pub struct Config {
     #[serde(default = "default_max_position_embeddings")]
     pub max_position_embeddings: usize,
     /// Gemma 2 and 3 use `hidden_activation` and may also include the older `hidden_act`.
-    #[serde(flatten, deserialize_with = "deserialize_hidden_act")]
     pub hidden_act: Option<String>,
+    hidden_activation: Option<String>,
     pub eos_token_id: Option<TokenIds>,
 
     // Position embeddings. Newer configs put everything in `rope_parameters`, per kind of layer
@@ -153,17 +155,15 @@ pub struct Config {
     mamba_proj_bias: Option<bool>,
 }
 
-/// An alias would reject checkpoints containing both names. Prefer Gemma's current setting.
-fn deserialize_hidden_act<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    #[derive(Deserialize)]
-    struct Names {
-        hidden_act: Option<String>,
-        hidden_activation: Option<String>,
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut config = Self::deserialize(deserializer)?;
+        // An alias would reject checkpoints containing both names.
+        if let Some(activation) = config.hidden_activation.take() {
+            config.hidden_act = Some(activation);
+        }
+        Ok(config)
     }
-    let names = Names::deserialize(deserializer)?;
-    Ok(names.hidden_activation.or(names.hidden_act))
 }
 
 /// Tells a field that was left out (`None`) from one set to null (`Some(None)`), for settings
@@ -621,14 +621,26 @@ fn flatten_text_config(json: Value) -> Value {
 }
 
 impl Config {
+    fn parse(text: &str) -> serde_json::Result<Self> {
+        // Only multimodal configs with a nested text model need a merged JSON object.
+        // Read ordinary configs directly so field errors keep their line and column.
+        #[derive(Deserialize)]
+        struct Layout {
+            text_config: Option<serde::de::IgnoredAny>,
+        }
+        if serde_json::from_str::<Layout>(text)?.text_config.is_some() {
+            serde_json::from_value(flatten_text_config(serde_json::from_str(text)?))
+        } else {
+            serde_json::from_str(text)
+        }
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let json: Value =
-            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        let mut config: Config = serde_json::from_value(flatten_text_config(json))
-            .with_context(|| format!("parsing {}", path.display()))?;
+        let mut config =
+            Self::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
         // InternVL says how its vision encoder's output is shaped outside `vision_config`.
         let (width, ratio) = (config.hidden_size, config.downsample_ratio);
         if let Some(vision) = &mut config.vision_config
@@ -1311,11 +1323,19 @@ mod tests {
         assert_eq!(qwen3.kind, VisionKind::Qwen3);
         assert_eq!(qwen3.token_width(), 4 * 2048);
         // The language model's settings come from text_config.
-        let flat = flatten_text_config(json!({"model_type": "qwen3_vl", "image_token_id": 5,
-            "text_config": {"model_type": "qwen3_vl_text", "hidden_size": 8}}));
-        assert_eq!(flat["model_type"], "qwen3_vl");
-        assert_eq!(flat["hidden_size"], 8);
-        assert_eq!(flat["image_token_id"], 5);
+        let config = Config::parse(
+            r#"{
+            "model_type": "qwen3_vl", "image_token_id": 5,
+            "text_config": {
+                "model_type": "qwen3_vl_text", "hidden_size": 8, "intermediate_size": 16,
+                "num_hidden_layers": 2, "num_attention_heads": 2, "vocab_size": 100
+            }
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(config.model_type, "qwen3_vl");
+        assert_eq!(config.hidden_size, 8);
+        assert_eq!(config.image_token_id, Some(5));
     }
 
     #[test]
@@ -1431,6 +1451,21 @@ mod tests {
             .unwrap();
         assert_eq!(arch.embedding_scale, 3072f32.sqrt());
         assert_eq!(arch.embedding_scale_bf16, 55.5);
+    }
+
+    #[test]
+    fn activation_errors_keep_their_source_location() {
+        let err = Config::parse(
+            r#"{
+            "model_type": "gemma2",
+            "unrelated": {"key": [1, 2]},
+            "hidden_act": "gelu",
+            "hidden_activation": false
+        }"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.line(), 5);
+        assert!(err.column() > 0);
     }
 
     #[test]

@@ -845,6 +845,21 @@ mod tests {
     }
 
     #[test]
+    fn split_merges_the_whole_delimiter_with_previous_text() {
+        for (delimiter, input, expected) in
+            [(" ", "ab ", vec!["ab "]), ("--", "a--b", vec!["a--", "b"])]
+        {
+            let mut json = toy_json();
+            json["pre_tokenizer"] = json!({
+                "type": "Split", "pattern": {"String": delimiter},
+                "behavior": "MergedWithPrevious", "invert": false
+            });
+            let tok = Tokenizer::from_json(&json).unwrap();
+            assert_eq!(tok.pre_tokenize(input.into(), true), expected, "{input:?}");
+        }
+    }
+
+    #[test]
     fn gemma_normalizes_spaces_before_splitting() {
         let tok = Tokenizer::from_json(&json!({
             "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
