@@ -52,8 +52,8 @@ pub struct Config {
     pub rms_norm_eps: f32,
     #[serde(default = "default_max_position_embeddings")]
     pub max_position_embeddings: usize,
-    /// `hidden_activation` in Gemma 2 and 3.
-    #[serde(alias = "hidden_activation")]
+    /// Gemma 2 and 3 use `hidden_activation` and may also include the older `hidden_act`.
+    #[serde(flatten, deserialize_with = "deserialize_hidden_act")]
     pub hidden_act: Option<String>,
     pub eos_token_id: Option<TokenIds>,
 
@@ -151,6 +151,19 @@ pub struct Config {
     mamba_dt_rank: Option<Value>,
     mamba_conv_bias: Option<bool>,
     mamba_proj_bias: Option<bool>,
+}
+
+/// An alias would reject checkpoints containing both names. Prefer Gemma's current setting.
+fn deserialize_hidden_act<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    struct Names {
+        hidden_act: Option<String>,
+        hidden_activation: Option<String>,
+    }
+    let names = Names::deserialize(deserializer)?;
+    Ok(names.hidden_activation.or(names.hidden_act))
 }
 
 /// Tells a field that was left out (`None`) from one set to null (`Some(None)`), for settings
@@ -1040,7 +1053,7 @@ impl Config {
             "smollm3" => self.use_sliding_window.unwrap_or(false) && !self.has_rope(l),
             "gemma3_text" => !(l + 1).is_multiple_of(self.sliding_window_pattern.unwrap_or(6)),
             // Alternating, starting with a window.
-            "gpt_oss" => l.is_multiple_of(2),
+            "gemma2" | "gpt_oss" => l.is_multiple_of(2),
             _ => false,
         };
         match sliding {
@@ -1051,9 +1064,9 @@ impl Config {
 
     fn window_size(&self) -> Option<usize> {
         match (self.model_type.as_str(), self.sliding_window) {
-            // Mistral and Qwen and Gemma 3 have a default, where others have none.
+            // An explicit null disables the window even for models with a default.
             (
-                "mistral" | "qwen2" | "qwen3" | "smollm3" | "gemma3_text" | "qwen2_5_vl"
+                "mistral" | "qwen2" | "qwen3" | "smollm3" | "gemma2" | "gemma3_text" | "qwen2_5_vl"
                 | "qwen2_vl" | "qwen3_vl",
                 None,
             ) => Some(4096),
@@ -1418,6 +1431,47 @@ mod tests {
             .unwrap();
         assert_eq!(arch.embedding_scale, 3072f32.sqrt());
         assert_eq!(arch.embedding_scale_bf16, 55.5);
+    }
+
+    #[test]
+    fn gemma2_accepts_both_activation_names() {
+        let gelu = "gelu_pytorch_tanh";
+        for (short, long, expected) in [
+            (Some(gelu), Some(gelu), gelu),
+            (Some("silu"), Some(gelu), gelu),
+            (None, Some("silu"), "silu"),
+            (Some("silu"), None, "silu"),
+        ] {
+            let c = config(json!({
+                "model_type": "gemma2", "hidden_act": short, "hidden_activation": long
+            }));
+            assert_eq!(c.hidden_act.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn gemma2_alternates_windows_unless_configured_otherwise() {
+        let windows = |settings| {
+            config(settings)
+                .architecture()
+                .unwrap()
+                .layers
+                .into_iter()
+                .map(|layer| layer.window)
+                .collect::<Vec<_>>()
+        };
+        let default = windows(json!({"model_type": "gemma2", "num_hidden_layers": 5}));
+        assert_eq!(default, [Some(4096), None, Some(4096), None, Some(4096)]);
+        let local =
+            windows(json!({"model_type": "gemma2", "num_hidden_layers": 4, "sliding_window": 9}));
+        assert_eq!(local, [Some(9), None, Some(9), None]);
+        let explicit = windows(json!({
+            "model_type": "gemma2", "num_hidden_layers": 2, "sliding_window": 9,
+            "layer_types": ["full_attention", "sliding_attention"]
+        }));
+        assert_eq!(explicit, [None, Some(9)]);
+        let off = windows(json!({"model_type": "gemma2", "sliding_window": null}));
+        assert!(off.iter().all(Option::is_none));
     }
 
     #[test]
