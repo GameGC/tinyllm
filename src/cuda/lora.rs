@@ -1,7 +1,7 @@
 //! One allocation per adapter. Graphs capture the address of the step buffer, which supplies
 //! fresh pointers to the weights and scratch space at every replay.
 
-use super::{Arg, CudaBackend, Pointer, Precision, StepPointers};
+use super::{Arg, CudaBackend, Gpu, Graph, GraphCache, Pointer, Precision, StepPointers};
 use crate::lora::{LoraAdapter, Module};
 use anyhow::{Result, ensure};
 
@@ -105,8 +105,47 @@ struct Resident {
     targets: Vec<(usize, usize)>,
 }
 
-#[derive(Default)]
-pub(super) struct Lora {
+/// Resources removed from the live model but still owned by its CUDA context.
+enum Retired<G> {
+    Buffer(Pointer),
+    Graph(G),
+}
+
+/// Only the driver operations needed to exercise adapter changes, including their failure paths.
+pub(super) trait Device {
+    type Graph;
+    fn attach(&self) -> Result<()>;
+    fn alloc(&self, elements: usize) -> Result<Pointer>;
+    fn write_now<T: Copy>(&self, to: Pointer, data: &[T]) -> Result<()>;
+    fn free(&self, pointer: Pointer) -> Result<()>;
+    fn try_destroy_graph(&self, graph: &mut Self::Graph) -> Result<()>;
+}
+
+impl Device for Gpu {
+    type Graph = Graph;
+
+    fn attach(&self) -> Result<()> {
+        Gpu::attach(self)
+    }
+
+    fn alloc(&self, elements: usize) -> Result<Pointer> {
+        Gpu::alloc(self, elements)
+    }
+
+    fn write_now<T: Copy>(&self, to: Pointer, data: &[T]) -> Result<()> {
+        Gpu::write_now(self, to, data)
+    }
+
+    fn free(&self, pointer: Pointer) -> Result<()> {
+        Gpu::free(self, pointer)
+    }
+
+    fn try_destroy_graph(&self, graph: &mut Graph) -> Result<()> {
+        Gpu::try_destroy_graph(self, graph)
+    }
+}
+
+pub(super) struct Lora<G = Graph> {
     /// Adapter numbers are permanent, starting at 1. Unloading leaves a hole.
     adapters: Vec<Option<Resident>>,
     /// Number of adapters using each stacked matrix. Only transitions to or from zero
@@ -114,9 +153,20 @@ pub(super) struct Lora {
     users: Vec<[u16; 4]>,
     hidden: Pointer,
     stride: usize,
+    pending: Vec<Retired<G>>,
 }
 
-impl Lora {
+impl<G> Lora<G> {
+    pub(super) fn new(layers: usize) -> Self {
+        Self {
+            adapters: Vec::new(),
+            users: vec![[0; 4]; layers],
+            hidden: Pointer::NULL,
+            stride: 0,
+            pending: Vec::new(),
+        }
+    }
+
     /// Append a LoraRow, two 64-bit device addresses, to the step buffer.
     pub(super) fn append_row(&self, words: &mut Vec<u32>, number: u16, row: usize) {
         if number == 0 {
@@ -142,85 +192,135 @@ impl Lora {
         self.adapters.push(Some(Resident { data, targets }));
     }
 
-    fn remove(&mut self, index: usize) {
-        let adapter = self.adapters[index].take().unwrap();
-        for (l, t) in adapter.targets {
-            self.users[l][t] -= 1;
-        }
+    fn retire_graphs(&mut self, graphs: &mut GraphCache<G>) {
+        // Remove every incompatible graph from the replay cache even without a current context.
+        self.pending.extend(
+            graphs
+                .extract_if(|key, _| key.1)
+                .map(|(_, g)| Retired::Graph(g)),
+        );
     }
-}
 
-impl CudaBackend {
-    fn discard_lora_graphs(&mut self) -> Result<()> {
-        for (_, graph) in self.graphs.extract_if(|key, _| key.1) {
-            self.gpu.destroy_graph(graph)?;
+    /// Only called with our context current. Try every resource, keeping only failures for retry.
+    fn cleanup(&mut self, gpu: &impl Device<Graph = G>) -> Result<()> {
+        let mut first = Ok(());
+        self.pending.retain_mut(|item| {
+            let result = match item {
+                Retired::Buffer(p) => gpu.free(*p),
+                Retired::Graph(g) => gpu.try_destroy_graph(g),
+            };
+            let failed = result.is_err();
+            if first.is_ok() {
+                first = result;
+            }
+            failed
+        });
+        first
+    }
+
+    fn upload(
+        &mut self,
+        gpu: &impl Device<Graph = G>,
+        graphs: &mut GraphCache<G>,
+        max_batch: usize,
+        packed: Packed,
+    ) -> Result<()> {
+        ensure!(
+            self.adapters.len() < u16::MAX as usize,
+            "out of LoRA adapter numbers"
+        );
+        gpu.attach()?;
+        self.cleanup(gpu)?;
+        let header = size_of_val(packed.parts.as_slice()) / 4;
+        let data = gpu.alloc(header + packed.weights.len())?;
+        let mut scratch = None;
+        // Stage all allocations and copies before touching live buffers or recorded launches.
+        let upload = (|| -> Result<()> {
+            gpu.write_now(data, &packed.parts)?;
+            gpu.write_now(data.offset(header), &packed.weights)?;
+            if packed.stride > self.stride {
+                scratch = Some(gpu.alloc(max_batch * packed.stride)?);
+            }
+            if self.changes_launches(&packed.targets, 0) {
+                self.retire_graphs(graphs);
+                self.cleanup(gpu)?;
+            }
+            if scratch.is_some() && self.hidden != Pointer::NULL {
+                gpu.free(self.hidden)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = upload {
+            // Failed cleanup must not mask the upload error or lose a device address.
+            for p in [Some(data), scratch].into_iter().flatten() {
+                if gpu.free(p).is_err() {
+                    self.pending.push(Retired::Buffer(p));
+                }
+            }
+            return Err(err);
+        }
+        if let Some(hidden) = scratch {
+            self.hidden = hidden;
+            self.stride = packed.stride;
+        }
+        self.insert(data, packed.targets);
+        Ok(())
+    }
+
+    fn unload(
+        &mut self,
+        gpu: &impl Device<Graph = G>,
+        graphs: &mut GraphCache<G>,
+        number: u16,
+    ) -> Result<()> {
+        // The engine retires a number once. Transfer ownership before any fallible driver calls.
+        if let Some(index) = number.checked_sub(1)
+            && let Some(slot) = self.adapters.get_mut(index as usize)
+            && let Some(adapter) = slot.take()
+        {
+            if self.changes_launches(&adapter.targets, 1) {
+                self.retire_graphs(graphs);
+            }
+            for (l, t) in adapter.targets {
+                self.users[l][t] -= 1;
+            }
+            self.pending.push(Retired::Buffer(adapter.data));
+            if self.users.iter().flatten().all(|&n| n == 0) {
+                self.pending.push(Retired::Buffer(self.hidden));
+                self.hidden = Pointer::NULL;
+                self.stride = 0;
+            }
+        }
+        if !self.pending.is_empty() {
+            gpu.attach()?;
+            self.cleanup(gpu)?;
         }
         Ok(())
     }
 
+    pub(super) fn attach_for_step(&mut self, gpu: &impl Device<Graph = G>) -> Result<()> {
+        gpu.attach()?;
+        // Retired resources cannot be replayed. A failed retry needn't interrupt live requests.
+        if !self.pending.is_empty() {
+            let _ = self.cleanup(gpu);
+        }
+        Ok(())
+    }
+}
+
+impl CudaBackend {
     pub(super) fn upload_adapter(&mut self, adapter: &LoraAdapter) -> Result<()> {
-        ensure!(
-            self.lora.adapters.len() < u16::MAX as usize,
-            "out of LoRA adapter numbers"
-        );
         let packed = Packed::new(
             adapter,
             |m| self.module_shape(m),
             self.architecture.residual_scale,
         )?;
-        self.gpu.attach()?;
-        self.lora.users.resize(self.layers.len(), [0; 4]);
-        let header = size_of_val(packed.parts.as_slice()) / 4;
-        let data = self.gpu.alloc(header + packed.weights.len())?;
-        // Publish the number only after a successful upload. On allocation failure the previous
-        // adapters, including their scratch space, must still be usable.
-        let upload = (|| -> Result<()> {
-            self.gpu.write_now(data, &packed.parts)?;
-            self.gpu.write_now(data.offset(header), &packed.weights)?;
-            if packed.stride > self.lora.stride {
-                let hidden = self.gpu.alloc(self.max_batch * packed.stride)?;
-                if self.lora.hidden != Pointer::NULL
-                    && let Err(err) = self.gpu.free(self.lora.hidden)
-                {
-                    self.gpu.free(hidden)?;
-                    return Err(err);
-                }
-                self.lora.hidden = hidden;
-                self.lora.stride = packed.stride;
-            }
-            if self.lora.changes_launches(&packed.targets, 0) {
-                self.discard_lora_graphs()?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = upload {
-            self.gpu.free(data)?;
-            return Err(err);
-        }
-        self.lora.insert(data, packed.targets);
-        Ok(())
+        self.lora
+            .upload(&self.gpu, &mut self.graphs, self.max_batch, packed)
     }
 
     pub(super) fn unload_adapter(&mut self, number: u16) -> Result<()> {
-        let Some(index) = number.checked_sub(1).map(usize::from) else {
-            return Ok(());
-        };
-        let Some(Some(adapter)) = self.lora.adapters.get(index) else {
-            return Ok(());
-        };
-        self.gpu.attach()?;
-        let data = adapter.data;
-        if self.lora.changes_launches(&adapter.targets, 1) {
-            self.discard_lora_graphs()?;
-        }
-        self.gpu.free(data)?;
-        self.lora.remove(index);
-        if self.lora.users.iter().flatten().all(|&n| n == 0) {
-            self.gpu.free(self.lora.hidden)?;
-            self.lora.hidden = Pointer::NULL;
-            self.lora.stride = 0;
-        }
-        Ok(())
+        self.lora.unload(&self.gpu, &mut self.graphs, number)
     }
 
     /// Queue out += B (A input) for each row with an adapter.
@@ -280,6 +380,7 @@ impl CudaBackend {
 mod tests {
     use super::*;
     use crate::lora::LoraPair;
+    use std::cell::{Cell, RefCell};
 
     #[test]
     fn packed_weights_skip_missing_projections_but_keep_their_output_offsets() {
@@ -338,36 +439,205 @@ mod tests {
         assert!(Packed::new(&adapter, |_| (3, 3), 1.).is_err());
     }
 
+    #[derive(Default)]
+    struct TestDevice {
+        fail_attach: Cell<bool>,
+        fail_alloc_size: Cell<usize>,
+        fail_free: Cell<bool>,
+        fail_graph: Cell<u32>,
+        next: Cell<u64>,
+        live: RefCell<Vec<Pointer>>,
+        destroyed: RefCell<Vec<u32>>,
+    }
+
+    impl Device for TestDevice {
+        type Graph = u32;
+
+        fn attach(&self) -> Result<()> {
+            ensure!(!self.fail_attach.get(), "attach");
+            Ok(())
+        }
+
+        fn alloc(&self, elements: usize) -> Result<Pointer> {
+            ensure!(elements != self.fail_alloc_size.get(), "alloc");
+            let p = Pointer(self.next.get() + 0x100000000);
+            self.next.set(p.0);
+            self.live.borrow_mut().push(p);
+            Ok(p)
+        }
+
+        fn write_now<T: Copy>(&self, _: Pointer, _: &[T]) -> Result<()> {
+            Ok(())
+        }
+
+        fn free(&self, p: Pointer) -> Result<()> {
+            assert!(!self.fail_attach.get());
+            ensure!(!self.fail_free.get(), "free");
+            let mut live = self.live.borrow_mut();
+            let i = live.iter().position(|&ptr| ptr == p).expect("double free");
+            live.swap_remove(i);
+            Ok(())
+        }
+
+        fn try_destroy_graph(&self, graph: &mut u32) -> Result<()> {
+            assert!(!self.fail_attach.get());
+            ensure!(*graph != self.fail_graph.get(), "destroy");
+            assert!(!self.destroyed.borrow().contains(graph));
+            self.destroyed.borrow_mut().push(*graph);
+            Ok(())
+        }
+    }
+
+    fn packed(module: Module, rank: usize) -> Packed {
+        let mut adapter = LoraAdapter {
+            name: "test".into(),
+            layers: vec![Default::default()],
+        };
+        adapter.layers[0][module as usize] = Some(LoraPair {
+            rank,
+            a: vec![1.; 2 * rank],
+            b: vec![1.; 2 * rank],
+        });
+        Packed::new(&adapter, |_| (2, 2), 1.).unwrap()
+    }
+
+    fn cached() -> (TestDevice, Lora<u32>, GraphCache<u32>) {
+        let gpu = TestDevice::default();
+        let mut lora = Lora::new(1);
+        let mut graphs = GraphCache::new();
+        lora.upload(&gpu, &mut graphs, 8, packed(Module::Q, 8))
+            .unwrap();
+        graphs.insert((1, false, false, 0), 1);
+        graphs.insert((1, true, false, 0), 2);
+        graphs.insert((2, true, false, 0), 3);
+        (gpu, lora, graphs)
+    }
+
     #[test]
     fn changing_adapters_keeps_other_addresses_and_compatible_launches() {
-        let mut lora = Lora {
-            users: vec![[0; 4]; 2],
-            hidden: Pointer(0x200000000),
-            stride: 8,
-            ..Default::default()
-        };
-        let qkv = vec![(0, 0), (1, 0)];
-        let first = Pointer(0x100000010);
-        assert!(lora.changes_launches(&qkv, 0));
-        lora.insert(first, qkv.clone());
-        assert!(!lora.changes_launches(&qkv, 0));
-        lora.insert(Pointer(0x100000020), qkv.clone());
-        assert!(!lora.changes_launches(&qkv, 1));
-        lora.remove(0);
-        assert!(lora.changes_launches(&[(0, 2)], 0));
-        // A higher rank moves scratch. The reloaded adapter gets number 3 even if CUDA
-        // reuses the first one's address. The next replay picks up both new addresses.
-        lora.stride = 64;
-        lora.hidden = Pointer(0x300000000);
-        lora.insert(first, qkv.clone());
+        let (gpu, mut lora, mut graphs) = cached();
+        lora.upload(&gpu, &mut graphs, 8, packed(Module::K, 8))
+            .unwrap();
+        lora.unload(&gpu, &mut graphs, 1).unwrap();
+        lora.upload(&gpu, &mut graphs, 8, packed(Module::V, 64))
+            .unwrap();
+        // 1 and 2 were the first adapter and scratch, 3 and 4 are adapters 2 and 3.
+        // The wider adapter moves scratch to allocation 5. All three graphs still work.
         let mut words = Vec::new();
         for (row, number) in [2, 0, 3].into_iter().enumerate() {
             lora.append_row(&mut words, number, row);
         }
-        assert_eq!(words, [0x20, 1, 0, 3, 0, 0, 0, 0, 0x10, 1, 512, 3]);
-        lora.remove(1);
-        assert!(lora.changes_launches(&qkv, 1));
-        lora.remove(2);
-        assert_eq!(lora.users, [[0; 4]; 2]);
+        assert_eq!(words, [0, 3, 0, 5, 0, 0, 0, 0, 0, 4, 512, 5]);
+        assert_eq!(graphs.len(), 3);
+        lora.unload(&gpu, &mut graphs, 2).unwrap();
+        lora.unload(&gpu, &mut graphs, 3).unwrap();
+        assert_eq!(lora.users, [[0; 4]]);
+        assert!(gpu.live.borrow().is_empty());
+        assert_eq!(graphs, GraphCache::from([((1, false, false, 0), 1)]));
+    }
+
+    #[test]
+    fn failed_attach_retires_graphs_and_retries_cleanup_on_next_step() {
+        let (gpu, mut lora, mut graphs) = cached();
+        gpu.fail_attach.set(true);
+        assert!(lora.unload(&gpu, &mut graphs, 1).is_err());
+        assert_eq!(graphs, GraphCache::from([((1, false, false, 0), 1)]));
+        assert_eq!(lora.users, [[0; 4]]);
+        assert_eq!(lora.hidden, Pointer::NULL);
+        assert_eq!(lora.stride, 0);
+        assert_eq!(lora.pending.len(), 4);
+        gpu.fail_attach.set(false);
+        lora.attach_for_step(&gpu).unwrap();
+        assert!(gpu.live.borrow().is_empty());
+        assert!(lora.pending.is_empty());
+        assert_eq!(gpu.destroyed.borrow().len(), 2);
+        lora.unload(&gpu, &mut graphs, 1).unwrap();
+        assert_eq!(lora.users, [[0; 4]]);
+    }
+
+    #[test]
+    fn retry_only_failed_resources_and_preserve_first_error() {
+        let (gpu, mut lora, mut graphs) = cached();
+        gpu.fail_graph.set(2);
+        gpu.fail_free.set(true);
+        let err = lora.unload(&gpu, &mut graphs, 1).unwrap_err();
+        assert_eq!(err.to_string(), "destroy");
+        assert_eq!(*gpu.destroyed.borrow(), [3]);
+        assert_eq!(lora.pending.len(), 3);
+        gpu.fail_graph.set(0);
+        lora.attach_for_step(&gpu).unwrap();
+        assert_eq!(*gpu.destroyed.borrow(), [3, 2]);
+        assert_eq!(lora.pending.len(), 2);
+        gpu.fail_free.set(false);
+        lora.unload(&gpu, &mut graphs, 1).unwrap();
+        assert!(gpu.live.borrow().is_empty());
+        assert!(lora.pending.is_empty());
+    }
+
+    #[test]
+    fn scratch_oom_keeps_graphs_and_rolls_back_without_consuming_a_number() {
+        let (gpu, mut lora, mut graphs) = cached();
+        let old = lora.hidden;
+        let recorded = graphs.clone();
+        gpu.fail_alloc_size.set(8 * 64);
+        gpu.fail_free.set(true);
+        let err = lora
+            .upload(&gpu, &mut graphs, 8, packed(Module::Down, 64))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "alloc");
+        assert_eq!(graphs, recorded);
+        assert_eq!((lora.hidden, lora.stride), (old, 8));
+        assert_eq!(lora.users, [[1, 0, 0, 0]]);
+        assert_eq!(lora.adapters.len(), 1);
+        assert_eq!(lora.pending.len(), 1);
+        gpu.fail_alloc_size.set(0);
+        gpu.fail_free.set(false);
+        lora.upload(&gpu, &mut graphs, 8, packed(Module::Down, 64))
+            .unwrap();
+        assert_eq!(lora.adapters.len(), 2);
+        assert_eq!(lora.users, [[1, 0, 0, 1]]);
+        assert_eq!(graphs, GraphCache::from([((1, false, false, 0), 1)]));
+        assert!(lora.pending.is_empty());
+        assert_eq!(gpu.live.borrow().len(), 3);
+    }
+
+    #[test]
+    fn failed_scratch_replacement_never_queues_the_live_buffer() {
+        let (gpu, mut lora, mut graphs) = cached();
+        let old = gpu.live.borrow().clone();
+        gpu.fail_free.set(true);
+        let err = lora
+            .upload(&gpu, &mut graphs, 8, packed(Module::Q, 64))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "free");
+        assert_eq!(lora.pending.len(), 2);
+        assert_eq!(lora.adapters.len(), 1);
+        assert_eq!((lora.hidden, lora.stride), (old[1], 8));
+        gpu.fail_free.set(false);
+        lora.attach_for_step(&gpu).unwrap();
+        assert_eq!(*gpu.live.borrow(), old);
+        assert_eq!(graphs.len(), 3);
+        lora.unload(&gpu, &mut graphs, 1).unwrap();
+        assert!(gpu.live.borrow().is_empty());
+    }
+
+    #[test]
+    fn failed_graph_destruction_returns_both_staged_buffers() {
+        let (gpu, mut lora, mut graphs) = cached();
+        let old = gpu.live.borrow().clone();
+        gpu.fail_graph.set(2);
+        assert!(
+            lora.upload(&gpu, &mut graphs, 8, packed(Module::Down, 64))
+                .is_err()
+        );
+        assert_eq!(lora.hidden, old[1]);
+        assert_eq!(*gpu.live.borrow(), old);
+        assert_eq!(lora.pending.len(), 1);
+        assert_eq!(lora.adapters.len(), 1);
+        assert_eq!(graphs.len(), 1);
+        gpu.fail_graph.set(0);
+        lora.attach_for_step(&gpu).unwrap();
+        assert!(lora.pending.is_empty());
+        assert_eq!(*gpu.destroyed.borrow(), [3, 2]);
     }
 }

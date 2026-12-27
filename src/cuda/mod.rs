@@ -794,6 +794,8 @@ struct StepData {
     deepstack_layers: usize,
 }
 
+type GraphCache<G = Graph> = HashMap<(usize, bool, bool, usize), G>;
+
 pub struct CudaBackend {
     gpu: Gpu,
     kernels: Kernels,
@@ -851,7 +853,7 @@ pub struct CudaBackend {
     /// a little GPU time per kernel, which only matters when the batch is small.
     /// Keyed by the batch size, whether any row uses an adapter, (for an EAGLE head) whether
     /// its hidden states are its model's features, and the attention kernel's blocks.
-    graphs: HashMap<(usize, bool, bool, usize), Graph>,
+    graphs: GraphCache,
 
     /// Two entries per row that wants logits: how many candidates it has, and the token drawn.
     results_device: Pointer,
@@ -1638,6 +1640,7 @@ impl CudaBackend {
                 embeddings: embed.data,
                 lm_head,
                 norm,
+                lora: lora::Lora::new(layers.len()),
                 layers,
                 architecture,
                 embedding_scale,
@@ -1687,7 +1690,6 @@ impl CudaBackend {
                 logits: Vec::new(),
                 hidden: Vec::new(),
                 gpu_name,
-                lora: lora::Lora::default(),
                 vision,
                 override_values: Growing::default(),
                 deepstack_rows: Growing::default(),
@@ -3351,7 +3353,7 @@ impl CudaBackend {
 
     fn try_forward(&mut self, rows: &[Row]) -> Result<()> {
         // Another backend (a draft model's) may have made its own context current.
-        self.gpu.attach()?;
+        self.lora.attach_for_step(&self.gpu)?;
         let batch = rows.len();
         assert!(batch <= self.max_batch, "batch larger than the buffers");
         let step = self.upload_step(rows)?;
@@ -4919,8 +4921,8 @@ impl Backend for CudaBackend {
     }
 
     fn attach(&mut self) {
-        self.gpu
-            .attach()
+        self.lora
+            .attach_for_step(&self.gpu)
             .expect("couldn't use the GPU from this thread");
     }
 
